@@ -1,0 +1,672 @@
+package net.osmand.plus.views.controls;
+
+import static android.view.ViewGroup.LayoutParams.WRAP_CONTENT;
+import static net.osmand.plus.OsmAndConstants.UI_HANDLER_MAP_HUD;
+import static net.osmand.plus.settings.backend.OsmandSettings.DEV_GRID_LAYOUT_DRAW_BUTTON_FRAMES;
+import static net.osmand.plus.settings.backend.OsmandSettings.DEV_GRID_LAYOUT_DRAW_CELLS;
+import static net.osmand.plus.settings.backend.OsmandSettings.DEV_GRID_LAYOUT_DRAW_SLOTS;
+import static net.osmand.shared.grid.ButtonPositionSize.*;
+
+import android.content.Context;
+import android.content.res.Resources;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.util.AttributeSet;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.FrameLayout;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.core.graphics.Insets;
+import androidx.core.view.WindowInsetsCompat;
+
+import net.osmand.PlatformUtil;
+import net.osmand.StateChangedListener;
+import net.osmand.plus.OsmandApplication;
+import net.osmand.plus.R;
+import net.osmand.plus.helpers.AndroidUiHelper;
+import net.osmand.plus.settings.backend.OsmandSettings;
+import net.osmand.plus.settings.backend.preferences.CommonPreference;
+import net.osmand.plus.settings.enums.PanelsLayoutMode;
+import net.osmand.plus.settings.enums.ScreenLayoutMode;
+import net.osmand.plus.utils.AndroidUtils;
+import net.osmand.plus.views.controls.ViewChangeProvider.ViewChangeListener;
+import net.osmand.plus.views.controls.maphudbuttons.MapButton;
+import net.osmand.plus.views.mapwidgets.configure.buttons.MapButtonState;
+import net.osmand.plus.views.mapwidgets.widgets.RulerWidget;
+import net.osmand.shared.grid.ButtonPositionSize;
+
+import org.apache.commons.logging.Log;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+public class MapHudLayout extends FrameLayout {
+
+	private static final int REFRESH_UI_ID = UI_HANDLER_MAP_HUD + 1;
+	private static final int REFRESH_VERTICAL_PANELS_ID = UI_HANDLER_MAP_HUD + 2;
+	private static final int REFRESH_ALARMS_CONTAINER_ID = UI_HANDLER_MAP_HUD + 3;
+	private static final int UI_REFRESH_INTERVAL_MILLIS = 100;
+	private static final float TOP_BAR_MAX_WIDTH_PERCENTAGE_PORTRAIT = 0.5f;
+	private static final float TOP_BAR_MAX_WIDTH_PERCENTAGE_LANDSCAPE = 0.6f;
+
+	private static final Log LOG = PlatformUtil.getLog(MapHudLayout.class);
+
+	private final OsmandApplication app;
+	private final OsmandSettings settings;
+
+	private final List<MapButton> mapButtons = new ArrayList<>();
+	private final Map<View, ButtonPositionSize> widgetPositions = new LinkedHashMap<>();
+	private final Map<View, ButtonPositionSize> additionalWidgetPositions = new LinkedHashMap<>();
+	private final ScreenLayoutMode screenLayoutMode;
+
+	private PanelsLayoutMode panelsLayoutMode;
+	private StateChangedListener<PanelsLayoutMode> panelsLayoutModeListener;
+
+	private View alarmsContainer;
+	private SideWidgetsPanel leftWidgetsPanel;
+	private SideWidgetsPanel rightWidgetsPanel;
+	private VerticalWidgetPanel bottomWidgetsPanel;
+
+	private final float dpToPx;
+	private final int panelsMargin;
+
+	private int topInset;
+	private int bottomInset;
+	private int leftInset;
+	private int rightInset;
+
+	private final boolean portrait;
+
+	private final Paint gridPaint = new Paint();
+	private final Paint gridCrosshairPaint = new Paint();
+	private final Paint slotPaintStroke = new Paint();
+	private final Paint slotPaintFill = new Paint();
+	private final Paint framePaintStroke = new Paint();
+
+	public MapHudLayout(@NonNull Context context) {
+		this(context, null);
+	}
+
+	public MapHudLayout(@NonNull Context context, @Nullable AttributeSet attrs) {
+		this(context, attrs, 0);
+	}
+
+	public MapHudLayout(@NonNull Context context, @Nullable AttributeSet attrs, int defStyleAttr) {
+		this(context, attrs, defStyleAttr, 0);
+	}
+
+	public MapHudLayout(@NonNull Context context, @Nullable AttributeSet attrs, int defStyleAttr, int defStyleRes) {
+		super(context, attrs, defStyleAttr, defStyleRes);
+
+		this.app = AndroidUtils.getApp(context);
+		this.settings = app.getSettings();
+		this.dpToPx = AndroidUtils.dpToPxF(context, 1);
+		this.panelsMargin = AndroidUtils.dpToPx(context, 16);
+		this.portrait = AndroidUiHelper.isOrientationPortrait(context);
+		this.screenLayoutMode = ScreenLayoutMode.getDefault(context);
+
+		CommonPreference<PanelsLayoutMode> preference = settings.getPanelsLayoutMode(context, screenLayoutMode);
+		this.panelsLayoutMode = preference.get();
+		preference.addListener(getPanelsLayoutModeListener());
+
+		gridPaint.setColor(0xE6FF9800); // systemOrange @ 90%
+		gridPaint.setStrokeWidth(1);
+		gridPaint.setStyle(Paint.Style.STROKE);
+
+		gridCrosshairPaint.setColor(0x808E8E8E); // systemGray @ 50%
+		gridCrosshairPaint.setStrokeWidth(1);
+		gridCrosshairPaint.setStyle(Paint.Style.STROKE);
+
+		slotPaintStroke.setColor(0xFF009688); // systemTeal
+		slotPaintStroke.setStrokeWidth(1);
+		slotPaintStroke.setStyle(Paint.Style.STROKE);
+
+		slotPaintFill.setColor(0x40009688); // systemTeal @ 25%
+		slotPaintFill.setStyle(Paint.Style.FILL);
+
+		framePaintStroke.setColor(0xFFFF0000); // systemRed
+		framePaintStroke.setStrokeWidth(1);
+		framePaintStroke.setStyle(Paint.Style.STROKE);
+	}
+
+	@Override
+	protected void onFinishInflate() {
+		super.onFinishInflate();
+
+		alarmsContainer = findViewById(R.id.alarms_container);
+		leftWidgetsPanel = findViewById(R.id.map_left_widgets_panel);
+		rightWidgetsPanel = findViewById(R.id.map_right_widgets_panel);
+		bottomWidgetsPanel = findViewById(R.id.map_bottom_widgets_panel);
+
+		setupPositions();
+	}
+
+	private void setupPositions() {
+		widgetPositions.clear();
+
+		if (shouldCenterVerticalPanels()) {
+			addPosition(leftWidgetsPanel, this::updateVerticalPanels);
+			addPosition(rightWidgetsPanel, this::updateVerticalPanels);
+
+			addPosition(findViewById(R.id.widget_top_bar));
+			addPosition(findViewById(R.id.top_widgets_panel));
+			addPosition(bottomWidgetsPanel, this::updateAlarmsContainer);
+		} else {
+			addPosition(findViewById(R.id.widget_top_bar));
+			addPosition(findViewById(R.id.top_widgets_panel));
+			addPosition(bottomWidgetsPanel);
+
+			addPosition(leftWidgetsPanel);
+			addPosition(rightWidgetsPanel);
+		}
+		addPosition(findViewById(R.id.left_side_menu));
+		addPosition(findViewById(R.id.measurement_buttons));
+		addPosition(findViewById(R.id.recording_note_layout));
+		addPosition(findViewById(R.id.add_gpx_point_bottom_sheet));
+	}
+
+	private void addPosition(@Nullable View view) {
+		addPosition(view, null);
+	}
+
+	private void addPosition(@Nullable View view, @Nullable Runnable callback) {
+		if (view != null) {
+			addViewChangeListener(view, callback);
+			widgetPositions.put(view, createWidgetPosition(view));
+		}
+	}
+
+	private void addViewChangeListener(@NonNull View view, @Nullable Runnable callback) {
+		if (view instanceof ViewChangeProvider provider) {
+			provider.addViewChangeListener(new ViewChangeListener() {
+				@Override
+				public void onSizeChanged(@NonNull View view, int width, int height, int oldWidth,
+						int oldHeight) {
+					if (width != oldWidth || height != oldHeight) {
+						if (callback != null) {
+							callback.run();
+						}
+						refresh();
+					}
+				}
+
+				@Override
+				public void onVisibilityChanged(@NonNull View view, int visibility) {
+					if (callback != null) {
+						callback.run();
+					}
+					refresh();
+				}
+			});
+		}
+	}
+
+	private void refresh() {
+		app.runInUIThreadAndCancelPrevious(REFRESH_UI_ID, this::updateButtons, UI_REFRESH_INTERVAL_MILLIS);
+	}
+
+	public void addMapButton(@NonNull MapButton button) {
+		LayoutParams params = new FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+		ButtonPositionSize position = button.getDefaultPositionSize();
+		if (position != null) {
+			updateButtonParams(params, position);
+		}
+		addViewChangeListener(button, null);
+
+		addView(button, params);
+		mapButtons.add(button);
+	}
+
+	public void addWidget(@NonNull View view) {
+		ButtonPositionSize position = createWidgetPosition(view);
+		LayoutParams params = new FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT);
+
+		updateButtonParams(params, position);
+		addViewChangeListener(view, null);
+
+		addView(view, params);
+		additionalWidgetPositions.put(view, position);
+	}
+
+	public void removeWidget(@NonNull View view) {
+		additionalWidgetPositions.remove(view);
+	}
+
+	public void removeMapButton(@NonNull MapButton button) {
+		removeView(button);
+		mapButtons.remove(button);
+	}
+
+	public void updateButtons() {
+		if (getWidth() <= 0 && getHeight() <= 0 && getVisibility() != VISIBLE) {
+			return;
+		}
+		Map<View, ButtonPositionSize> map = getButtonPositionSizes();
+		for (Map.Entry<View, ButtonPositionSize> entry : map.entrySet()) {
+			View view = entry.getKey();
+			if (view instanceof MapButton || view instanceof RulerWidget) {
+				updatePositionParams(view, entry.getValue());
+			}
+		}
+	}
+
+	@NonNull
+	private Map<View, ButtonPositionSize> getButtonPositionSizes() {
+		Map<View, ButtonPositionSize> map = collectPositions();
+		List<ButtonPositionSize> list = new ArrayList<>(map.values());
+
+//		LOG.info("--------START--------");
+//		for (ButtonPositionSize b : list) {
+//			LOG.info(b + " value = " + b.toLongValue());
+//		}
+//		LOG.info("--------");
+
+		int width = Math.round(getAdjustedWidth() / dpToPx / CELL_SIZE_DP);
+		int height = Math.round(getAdjustedHeight() / dpToPx / CELL_SIZE_DP);
+		ButtonPositionSize.Companion.computeNonOverlap(1, list, width, height);
+
+//		for (ButtonPositionSize b : list) {
+//			LOG.info(b + " value = " + b.toLongValue());
+//		}
+//		LOG.info("--------END--------");
+
+		return map;
+	}
+
+	@NonNull
+	public Map<View, ButtonPositionSize> collectPositions() {
+		Map<View, ButtonPositionSize> map = new LinkedHashMap<>();
+
+		for (Map.Entry<View, ButtonPositionSize> entry : widgetPositions.entrySet()) {
+			View view = entry.getKey();
+			if (view.getVisibility() == VISIBLE) {
+				ButtonPositionSize position = createWidgetPosition(view);
+				if (position.getHeight() > 0 && position.getWidth() > 0) {
+					map.put(view, position);
+				}
+			}
+		}
+		for (MapButton button : mapButtons) {
+			if (button.getVisibility() == VISIBLE) {
+				ButtonPositionSize position = button.getDefaultPositionSize();
+				if (position != null && position.getHeight() > 0 && position.getWidth() > 0) {
+					map.put(button, position);
+				}
+			}
+		}
+		for (Map.Entry<View, ButtonPositionSize> entry : additionalWidgetPositions.entrySet()) {
+			View view = entry.getKey();
+			if (view.getVisibility() == VISIBLE) {
+				ButtonPositionSize position = updateWidgetPosition(view, entry.getValue());
+				if (position.getHeight() > 0 && position.getWidth() > 0) {
+					map.put(view, position);
+				}
+			}
+		}
+		return map;
+	}
+
+	@NonNull
+	private ButtonPositionSize createWidgetPosition(@NonNull View view) {
+		int id = view.getId();
+		String name = getViewName(view);
+		ButtonPositionSize position = new ButtonPositionSize(name);
+		if (view instanceof VerticalWidgetPanel panel) {
+			position.setMoveDescendantsVertical();
+			position.setPositionVertical(panel.isTopPanel() ? POS_TOP : POS_BOTTOM);
+			position.setPositionHorizontal(shouldCenterVerticalPanels() ? POS_LEFT : POS_FULL_WIDTH);
+			position.setNonMoveable();
+		} else if (view instanceof SideWidgetsPanel panel) {
+			position.setMoveDescendantsVertical();
+			position.setPositionVertical(POS_TOP);
+			position.setPositionHorizontal(panel.rightSide ? POS_RIGHT : POS_LEFT);
+			position.setNonMoveable();
+		} else if (id == R.id.left_side_menu) {
+			position.setMoveDescendantsHorizontal();
+			position.setPositionVertical(POS_TOP);
+			position.setPositionHorizontal(POS_LEFT);
+			position.setNonMoveable();
+		} else if (id == R.id.widget_top_bar) {
+			position.setMoveDescendantsVertical();
+			position.setPositionVertical(POS_TOP);
+			position.setPositionHorizontal(shouldCenterVerticalPanels() ? POS_LEFT : POS_FULL_WIDTH);
+			position.setNonMoveable();
+		} else if (id == R.id.measurement_buttons) {
+			position.setMoveDescendantsHorizontal();
+			position.setPositionVertical(POS_BOTTOM);
+			position.setPositionHorizontal(POS_LEFT);
+		} else if (id == R.id.add_gpx_point_bottom_sheet || id == R.id.recording_note_layout) {
+			if (portrait) {
+				position.setMoveDescendantsVertical();
+			} else {
+				position.setMoveDescendantsHorizontal();
+			}
+			position.setPositionVertical(POS_BOTTOM);
+			position.setPositionHorizontal(portrait ? POS_FULL_WIDTH : POS_LEFT);
+			position.setNonMoveable();
+		} else if (view instanceof RulerWidget) {
+			position.setMoveHorizontal();
+			position.setPositionVertical(POS_BOTTOM);
+			position.setPositionHorizontal(POS_LEFT);
+		}
+		return updateWidgetPosition(view, position);
+	}
+
+	@NonNull
+	private String getViewName(@NonNull View view) {
+		try {
+			return getResources().getResourceEntryName(view.getId());
+		} catch (Resources.NotFoundException e) {
+			return view.toString();
+		}
+	}
+
+	@NonNull
+	private ButtonPositionSize updateWidgetPosition(@NonNull View view,
+			@NonNull ButtonPositionSize position) {
+		int id = view.getId();
+		int width = (int) AndroidUtils.pxToDpF(getContext(), view.getWidth()) / 8;
+		int height = (int) AndroidUtils.pxToDpF(getContext(), view.getHeight()) / 8;
+		position.setSize(width, height);
+
+		if (view instanceof SideWidgetsPanel || id == R.id.measurement_buttons
+				|| view instanceof VerticalWidgetPanel && shouldCenterVerticalPanels()) {
+			int[] margins = AndroidUtils.getRelativeMargins(this, view);
+			applyInsetsToMargins(margins);
+
+			if (margins[0] >= 0 && margins[1] >= 0 && margins[2] >= 0 && margins[3] >= 0) {
+				int parentWidth = getAdjustedWidth();
+				int parentHeight = getAdjustedHeight();
+
+				boolean top = position.isTop();
+				boolean left = position.isLeft();
+				int x = left ? margins[0] : margins[2];
+				int y = top ? margins[1] : margins[3];
+
+				position.calcGridPositionFromPixel(dpToPx, parentWidth, parentHeight, left, x, top, y);
+			}
+		} else if (view instanceof RulerWidget) {
+			position.setMarginX(0);
+			position.setMarginY(0);
+		}
+		return position;
+	}
+
+	private void applyInsetsToMargins(int[] margins) {
+		margins[0] -= leftInset;
+		margins[1] -= topInset;
+		margins[2] -= rightInset;
+		margins[3] -= bottomInset;
+	}
+
+	public void updatePositionParams(@NonNull View view, @NonNull ButtonPositionSize position) {
+		LayoutParams params = (LayoutParams) view.getLayoutParams();
+
+		boolean changed = updateButtonParams(params, position);
+		if (changed) {
+			view.setLayoutParams(params);
+		}
+	}
+
+	public boolean updateButtonParams(@NonNull LayoutParams params, @NonNull ButtonPositionSize position) {
+		boolean changed = false;
+
+		int gravity;
+		int startMargin;
+		int topMargin;
+		int endMargin;
+		int bottomMargin;
+
+		int marginX = position.getXStartPix(dpToPx);
+		int marginY = position.getYStartPix(dpToPx);
+
+		if (position.isLeft()) {
+			gravity = Gravity.START;
+			endMargin = 0;
+			startMargin = marginX;
+		} else {
+			gravity = Gravity.END;
+			startMargin = 0;
+			endMargin = marginX;
+		}
+		if (position.isTop()) {
+			gravity |= Gravity.TOP;
+			bottomMargin = 0;
+			topMargin = marginY;
+		} else {
+			gravity |= Gravity.BOTTOM;
+			topMargin = 0;
+			bottomMargin = marginY;
+		}
+		if (startMargin != params.getMarginStart() || topMargin != params.topMargin
+				|| endMargin != params.getMarginEnd() || bottomMargin != params.bottomMargin) {
+			changed = true;
+
+			params.topMargin = topMargin;
+			params.bottomMargin = bottomMargin;
+			params.setMarginStart(startMargin);
+			params.setMarginEnd(endMargin);
+		}
+		if (params.gravity != gravity) {
+			changed = true;
+			params.gravity = gravity;
+		}
+		return changed;
+	}
+
+	public void updateButton(@NonNull MapButton button, boolean save) {
+		MapButtonState buttonState = button.getButtonState();
+		ButtonPositionSize positionSize = buttonState != null ? buttonState.getPositionSize() : null;
+		if (buttonState != null) {
+			int width = getAdjustedWidth();
+			int height = getAdjustedHeight();
+			LayoutParams params = (LayoutParams) button.getLayoutParams();
+
+			positionSize.calcGridPositionFromPixel(dpToPx, width, height,
+					positionSize.isLeft(), positionSize.isLeft() ? params.getMarginStart() : params.getMarginEnd(),
+					positionSize.isTop(), positionSize.isTop() ? params.topMargin : params.bottomMargin);
+		}
+		if (save) {
+			button.savePosition();
+		}
+		updateButtons(); // relayout to avoid overlap
+	}
+
+	public int getAdjustedHeight() {
+		return getHeight() - topInset - bottomInset;
+	}
+
+	public int getAdjustedWidth() {
+		return getWidth() - leftInset - rightInset;
+	}
+
+	private boolean shouldCenterVerticalPanels() {
+		return panelsLayoutMode == PanelsLayoutMode.COMPACT;
+	}
+
+	@NonNull
+	private StateChangedListener<PanelsLayoutMode> getPanelsLayoutModeListener() {
+		if (panelsLayoutModeListener == null) {
+			panelsLayoutModeListener = change -> app.runInUIThread(() -> {
+				panelsLayoutMode = settings.getPanelsLayoutMode(getContext(), screenLayoutMode).get();
+				setupPositions();
+				updateVerticalPanels();
+				updateAlarmsContainer();
+				refresh();
+			});
+		}
+		return panelsLayoutModeListener;
+	}
+
+	@Override
+	protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+		super.onSizeChanged(w, h, oldw, oldh);
+		if (w > 0 && w != oldw) {
+			updateVerticalPanels();
+
+			if (shouldCenterVerticalPanels()) {
+				updateAlarmsContainer();
+			}
+		}
+	}
+
+	public void updateVerticalPanels() {
+		app.runInUIThreadAndCancelPrevious(REFRESH_VERTICAL_PANELS_ID, () -> {
+			updateHorizontalMargins(findViewById(R.id.top_widgets_panel));
+			updateHorizontalMargins(bottomWidgetsPanel);
+		}, UI_REFRESH_INTERVAL_MILLIS);
+	}
+
+	private void updateHorizontalMargins(@Nullable View view) {
+		int totalWidth = getWidth();
+		if (view == null || leftWidgetsPanel == null || rightWidgetsPanel == null || totalWidth <= 0) {
+			return;
+		}
+		if (view.getLayoutParams() instanceof MarginLayoutParams params) {
+			int leftMargin = 0;
+			int rightMargin = 0;
+
+			if (shouldCenterVerticalPanels()) {
+				float percentage = portrait ? TOP_BAR_MAX_WIDTH_PERCENTAGE_PORTRAIT : TOP_BAR_MAX_WIDTH_PERCENTAGE_LANDSCAPE;
+
+				int defaultWidth = (int) (totalWidth * percentage);
+				int defaultMargin = (totalWidth - defaultWidth) / 2;
+
+				int leftWidth = leftWidgetsPanel.getVisibility() == VISIBLE ? leftWidgetsPanel.getWidth() : 0;
+				int rightWidth = rightWidgetsPanel.getVisibility() == VISIBLE ? rightWidgetsPanel.getWidth() : 0;
+
+				leftMargin = Math.max(defaultMargin, leftWidth > 0 ? leftWidth + panelsMargin : 0);
+				rightMargin = Math.max(defaultMargin, rightWidth > 0 ? rightWidth + panelsMargin : 0);
+			}
+			if (params.leftMargin != leftMargin || params.rightMargin != rightMargin) {
+				params.leftMargin = leftMargin;
+				params.rightMargin = rightMargin;
+				view.setLayoutParams(params);
+			}
+		}
+	}
+
+	private void updateAlarmsContainer() {
+		app.runInUIThreadAndCancelPrevious(REFRESH_ALARMS_CONTAINER_ID, () -> {
+			if (alarmsContainer != null && alarmsContainer.getLayoutParams() instanceof MarginLayoutParams params) {
+				int marginId = portrait ? R.dimen.map_alarm_bottom_margin : R.dimen.map_alarm_bottom_margin_land;
+				int baseMargin = getResources().getDimensionPixelSize(marginId);
+
+				int panelMargin = 0;
+				if (shouldCenterVerticalPanels() && bottomWidgetsPanel != null && bottomWidgetsPanel.getVisibility() == VISIBLE) {
+					panelMargin = bottomWidgetsPanel.getHeight();
+				}
+				int bottomMargin = Math.max(baseMargin, panelMargin);
+				if (params.bottomMargin != bottomMargin) {
+					params.bottomMargin = bottomMargin;
+					alarmsContainer.setLayoutParams(params);
+				}
+			}
+		}, UI_REFRESH_INTERVAL_MILLIS);
+	}
+
+	@Override
+	protected void dispatchDraw(@NonNull Canvas canvas) {
+		super.dispatchDraw(canvas);
+
+		if (!DEV_GRID_LAYOUT_DRAW_CELLS && !DEV_GRID_LAYOUT_DRAW_SLOTS && !DEV_GRID_LAYOUT_DRAW_BUTTON_FRAMES) {
+			return;
+		}
+
+		float cellSizePx = CELL_SIZE_DP * dpToPx;
+		float marginPx = DEF_MARGIN_DP * dpToPx;
+		int width = getWidth();
+		int height = getHeight();
+
+		if (cellSizePx <= 0) {
+			return;
+		}
+
+		if (DEV_GRID_LAYOUT_DRAW_CELLS) {
+			float left0 = marginPx + leftInset;
+			float right0 = width - marginPx - rightInset;
+			float top0 = marginPx + topInset;
+			float bottom0 = height - marginPx - bottomInset;
+			float midX = (left0 + right0) / 2;
+			float midY = (top0 + bottom0) / 2;
+
+			// Top-Left
+			for (float x = left0; x < midX; x += cellSizePx)
+				canvas.drawLine(x, top0, x, midY, gridPaint);
+			for (float y = top0; y < midY; y += cellSizePx)
+				canvas.drawLine(left0, y, midX, y, gridPaint);
+
+			// Top-Right
+			for (float x = right0; x > midX; x -= cellSizePx)
+				canvas.drawLine(x, top0, x, midY, gridPaint);
+			for (float y = top0; y < midY; y += cellSizePx)
+				canvas.drawLine(midX, y, right0, y, gridPaint);
+
+			// Bottom-Left
+			for (float x = left0; x < midX; x += cellSizePx)
+				canvas.drawLine(x, midY, x, bottom0, gridPaint);
+			for (float y = bottom0; y > midY; y -= cellSizePx)
+				canvas.drawLine(left0, y, midX, y, gridPaint);
+
+			// Bottom-Right
+			for (float x = right0; x > midX; x -= cellSizePx)
+				canvas.drawLine(x, midY, x, bottom0, gridPaint);
+			for (float y = bottom0; y > midY; y -= cellSizePx)
+				canvas.drawLine(midX, y, right0, y, gridPaint);
+
+			// Crosshairs
+			canvas.drawLine(midX, top0, midX, bottom0, gridCrosshairPaint);
+			canvas.drawLine(left0, midY, right0, midY, gridCrosshairPaint);
+		}
+
+		if (DEV_GRID_LAYOUT_DRAW_SLOTS || DEV_GRID_LAYOUT_DRAW_BUTTON_FRAMES) {
+			Map<View, ButtonPositionSize> map = getButtonPositionSizes();
+			for (Map.Entry<View, ButtonPositionSize> entry : map.entrySet()) {
+				View view = entry.getKey();
+				ButtonPositionSize position = entry.getValue();
+
+				if (DEV_GRID_LAYOUT_DRAW_BUTTON_FRAMES) {
+					canvas.drawRect(view.getLeft(), view.getTop(), view.getRight(), view.getBottom(), framePaintStroke);
+				}
+				if (DEV_GRID_LAYOUT_DRAW_SLOTS) {
+					float left, top, right, bottom;
+					int marginX = position.getXStartPix(dpToPx);
+					int marginY = position.getYStartPix(dpToPx);
+					int viewWidth = position.getWidthPix(dpToPx);
+					int viewHeight = position.getHeightPix(dpToPx);
+
+					if (position.isLeft()) {
+						left = marginX + leftInset;
+						right = left + viewWidth;
+					} else {
+						right = width - marginX - rightInset;
+						left = right - viewWidth;
+					}
+
+					if (position.isTop()) {
+						top = marginY + topInset;
+						bottom = top + viewHeight;
+					} else {
+						bottom = height - marginY - bottomInset;
+						top = bottom - viewHeight;
+					}
+
+					canvas.drawRect(left, top, right, bottom, slotPaintFill);
+					canvas.drawRect(left, top, right, bottom, slotPaintStroke);
+				}
+			}
+		}
+	}
+
+	public void setWindowInsets(@NonNull WindowInsetsCompat windowInsets) {
+		Insets insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+		topInset = insets.top;
+		bottomInset = insets.bottom;
+		leftInset = insets.left;
+		rightInset = insets.right;
+	}
+}
